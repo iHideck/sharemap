@@ -4,12 +4,15 @@ import { sparkline, stackChart, type Series } from "./chart";
 import {
   compactPopulation,
   flag,
+  latestAt,
   leaderOf,
   percent,
-  ranking,
   ranked,
+  ranking,
+  shareAt,
   sharesAt,
   signed,
+  valueOf,
   years,
   type Countries,
   type Row,
@@ -18,28 +21,33 @@ import {
 import { atlasFromTopology, type Atlas } from "./geo";
 import { AGGREGATES, REGIONS, label, monthName, t, type Locale } from "./labels";
 import { worldMap, type WorldMap } from "./map";
+import { TOPICS, TOPIC_IDS, topicInfo, type TopicInfo } from "./topics";
 
 const BASE = import.meta.env.BASE_URL;
-const TOPIC = "mobile-os";
 /** ランキングで差を見る年数 */
 const SPAN = 5;
 /** ランキングで、最初に出す国の数 */
 const TOP = 30;
 const BIG = 1_000_000;
+const INTERNET = "internet";
 
-type Mode = "ios" | "android" | "leader";
-type SortKey = "value" | "change" | "population";
+/** 地図の塗り方。項目の割合（版の題目では、その版以降の割合）か、いちばん多い項目 */
+type Mode = { kind: "share"; id: string } | { kind: "leader" };
+type SortKey = "value" | "change" | "population" | "users";
 
 interface State {
   locale: Locale;
+  topic: TopicInfo;
   data: TopicData;
+  /** 読み込んだ題目 */
+  loaded: Map<string, TopicData>;
   countries: Countries;
   atlas: Atlas;
   year: number;
   mode: Mode;
-  /** 国のコードか、世界・大陸のコード（ww・as など） */
+  /** 国のコードか、世界・大陸・地域のコード（ww・as・EAS など） */
   place: string;
-  rank: { index: number; region: string | null; big: boolean; sort: SortKey; desc: boolean; expanded: boolean };
+  rank: { id: string; region: string | null; big: boolean; sort: SortKey; desc: boolean; expanded: boolean };
   showTable: boolean;
 }
 
@@ -82,67 +90,159 @@ async function json<T>(path: string): Promise<T> {
 
 const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+async function loadTopic(state: Pick<State, "loaded">, id: string): Promise<TopicData> {
+  const hit = state.loaded.get(id);
+  if (hit) return hit;
+  const data = await json<TopicData>(`data/${id}.json`);
+  state.loaded.set(id, data);
+  return data;
+}
+
+/** 題目と、その題目の「使う人（およそ）」に要る題目を読む */
+async function loadWithDeps(state: Pick<State, "loaded">, info: TopicInfo): Promise<TopicData> {
+  const users = info.users;
+  const deps = [INTERNET, ...(typeof users === "object" ? [users.base.topic] : [])];
+  const [data] = await Promise.all([loadTopic(state, info.id), ...deps.map((d) => loadTopic(state, d))]);
+  return data;
+}
+
 // ---- 名前と色 ----
 
 function placeName(state: State, code: string): string {
   if (AGGREGATES[code]) return label(AGGREGATES, code, state.locale);
+  if (REGIONS[code]) return label(REGIONS, code, state.locale);
   const place = state.atlas.countries.get(code);
   if (!place) return code;
   return state.locale === "ja" ? place.nameJa : place.nameEn;
 }
+
+const indexOf = (data: TopicData, id: string) => data.categories.findIndex((c) => c.id === id);
+const lastIndex = (data: TopicData) => data.categories.length - 1;
 
 function categoryName(state: State, index: number): string {
   const c = state.data.categories[index];
   return state.locale === "ja" ? c.ja : c.en;
 }
 
-const colorOf = (id: string) => `var(--os-${id}, var(--os-other))`;
-
-function seriesOf(state: State): Series[] {
-  return state.data.categories.map((c, i) => ({ name: categoryName(state, i), color: colorOf(c.id) }));
+/** 「iOS の割合」「ネットを使う人の割合」。日本語は、名前が英字で終わるときだけ空ける */
+function shareLabel(state: State, index: number): string {
+  const name = categoryName(state, index);
+  if (state.locale === "en") return t("en", "shareOf", { name });
+  return /[\x21-\x7e]$/.test(name) ? `${name} の割合` : `${name}の割合`;
 }
 
-const indexOf = (state: State, id: string) => state.data.categories.findIndex((c) => c.id === id);
+/** 地図やランキングの値の名前。版の題目では「iOS 18 以降」 */
+function measureName(state: State, index: number): string {
+  const name = categoryName(state, index);
+  return state.data.ordinal ? t(state.locale, "orNewer", { name }) : name;
+}
+
+/** 項目の色。版は古いほど薄い 1 つの色の濃淡、ほかは決まった順の色。最後（そのほか）は灰色 */
+function colorOf(data: TopicData, index: number): string {
+  const last = lastIndex(data);
+  if (index === last) return "var(--slot-other)";
+  if (data.ordinal) {
+    const p = last <= 1 ? 100 : Math.round((100 * index) / (last - 1));
+    return `color-mix(in oklab, var(--ord-new) ${p}%, var(--ord-old))`;
+  }
+  return `var(--slot-${index + 1})`;
+}
+
+function seriesOf(state: State): Series[] {
+  return state.data.categories.map((_, i) => ({ name: categoryName(state, i), color: colorOf(state.data, i) }));
+}
+
+function partialMonth(data: TopicData): number | null {
+  const month = Number(data.through.slice(5, 7));
+  return month < 12 ? month : null;
+}
 
 function yearTitle(state: State, year: number): string {
-  if (year !== state.data.lastYear) return state.locale === "ja" ? `${year} 年` : String(year);
-  const month = Number(state.data.through.slice(5, 7));
+  const month = partialMonth(state.data);
+  if (year !== state.data.lastYear || month === null) return state.locale === "ja" ? `${year} 年` : String(year);
   const note = t(state.locale, "partial", { month: monthName(month, state.locale) });
   return state.locale === "ja" ? `${year} 年（${note}）` : `${year} (${note})`;
 }
 
-/** 地図の塗り。シェアは 1 つの色の濃さ、いちばん多い OS は色の種類とシェアの濃さで */
+function featuredIndexes(state: State): number[] {
+  return state.data.featured.map((id) => indexOf(state.data, id)).filter((i) => i >= 0);
+}
+
+/** 地図の塗り。割合は 1 つの色の濃さ、いちばん多い項目は色の種類とシェアの濃さで */
 function fillOf(state: State, code: string): string | null {
   const values = sharesAt(state.data, code, state.year);
   if (!values) return null;
-  if (state.mode === "leader") {
+  const [f0, f1] = featuredIndexes(state);
+  if (state.mode.kind === "leader") {
     const i = leaderOf(values);
-    const id = state.data.categories[i].id;
-    const key = id === "ios" || id === "android" ? id : "older";
+    const key = i === f0 ? "1" : i === f1 ? "2" : "older";
     // シェアが 30% なら薄く、90% 以上なら濃く
     const strength = Math.round(35 + 65 * Math.min(1, Math.max(0, (values[i] - 30) / 60)));
     return `color-mix(in oklab, var(--lead-${key}) ${strength}%, var(--seq-lo))`;
   }
-  const v = values[indexOf(state, state.mode)] ?? 0;
-  return `color-mix(in oklab, var(--seq-${state.mode}) ${Math.round(v)}%, var(--seq-lo))`;
+  const index = indexOf(state.data, state.mode.id);
+  const v = valueOf(state.data, values, index);
+  return `color-mix(in oklab, var(--seq-${index === f1 ? 2 : 1}) ${Math.round(v)}%, var(--seq-lo))`;
+}
+
+// ---- 使う人（およそ） ----
+
+function usersOf(state: State, code: string, year: number, value: number): number | null {
+  const users = state.topic.users;
+  const population = state.countries[code]?.population;
+  if (!users || !population) return null;
+  if (users === "direct") return (population * value) / 100;
+  const internet = state.loaded.get(INTERNET);
+  const online = internet ? latestAt(internet, code, year, 0) : null;
+  if (!online) return null;
+  let share = value / 100;
+  if (typeof users === "object") {
+    const base = state.loaded.get(users.base.topic);
+    const baseShare = base ? shareAt(base, code, year, indexOf(base, users.base.category)) : null;
+    if (baseShare === null) return null;
+    share *= baseShare / 100;
+  }
+  return (population * online.value * share) / 100;
 }
 
 // ---- URL に状態を残す（共有できるように） ----
 
-function readHash(state: State) {
+interface HashState {
+  topic: string;
+  year: number | null;
+  mode: string | null;
+  place: string | null;
+}
+
+function parseHash(): HashState {
   const q = new URLSearchParams(location.hash.replace(/^#/, ""));
-  const year = Number(q.get("year"));
-  if (year >= state.data.firstYear && year <= state.data.lastYear) state.year = year;
-  const mode = q.get("mode");
-  if (mode === "ios" || mode === "android" || mode === "leader") state.mode = mode;
-  const place = q.get("place");
-  if (place && state.data.series[place]) state.place = place;
+  const topic = q.get("topic");
+  return {
+    topic: topic && TOPIC_IDS.includes(topic) ? topic : TOPIC_IDS[0],
+    year: Number(q.get("year")) || null,
+    mode: q.get("mode"),
+    place: q.get("place"),
+  };
+}
+
+/** 題目のデータに合わせて、年・塗り方・場所を、ありうる値に直す */
+function applyHash(state: State, hash: HashState) {
+  const { data } = state;
+  const year = hash.year ?? state.year;
+  state.year = year >= data.firstYear && year <= data.lastYear ? year : data.lastYear;
+  if (hash.mode === "leader" && data.leader) state.mode = { kind: "leader" };
+  else if (hash.mode && indexOf(data, hash.mode) >= 0 && indexOf(data, hash.mode) < lastIndex(data)) state.mode = { kind: "share", id: hash.mode };
+  else if (state.mode.kind === "leader" ? !data.leader : indexOf(data, state.mode.id) < 0) state.mode = { kind: "share", id: data.featured[0] };
+  const place = hash.place ?? state.place;
+  state.place = data.series[place] ? place : "ww";
+  if (indexOf(data, state.rank.id) < 0) state.rank = { ...state.rank, id: data.featured[0], sort: "value", desc: true };
 }
 
 function writeHash(state: State) {
   const q = new URLSearchParams();
+  q.set("topic", state.topic.id);
   q.set("year", String(state.year));
-  q.set("mode", state.mode);
+  q.set("mode", state.mode.kind === "leader" ? "leader" : state.mode.id);
   if (state.place !== "ww") q.set("place", state.place);
   history.replaceState(null, "", `#${q}`);
 }
@@ -155,7 +255,7 @@ function shareBar(state: State, values: number[]): HTMLElement {
     if (v < 0.3) return;
     const seg = h("span");
     seg.style.flexGrow = String(v);
-    seg.style.background = colorOf(state.data.categories[i].id);
+    seg.style.background = colorOf(state.data, i);
     bar.append(seg);
   });
   return bar;
@@ -165,8 +265,7 @@ function shareList(state: State, values: number[], limit: number): HTMLElement {
   const list = h("ul", { class: "share-list" });
   for (const i of ranked(values).slice(0, limit)) {
     if (values[i] < 0.05) continue;
-    const li = h("li", {}, h("span", { class: "dot", style: `--c: ${colorOf(state.data.categories[i].id)}` }), h("span", {}, categoryName(state, i)), h("b", {}, percent(values[i], state.locale)));
-    list.append(li);
+    list.append(h("li", {}, h("span", { class: "dot", style: `--c: ${colorOf(state.data, i)}` }), h("span", {}, categoryName(state, i)), h("b", {}, percent(values[i], state.locale))));
   }
   return list;
 }
@@ -181,6 +280,9 @@ function showTip(state: State, tip: HTMLElement, code: string | null, event: Poi
     tip,
     h("strong", {}, `${flag(code)} ${placeName(state, code)}`),
     h("span", { class: "tip-year" }, yearTitle(state, state.year)),
+    values && state.mode.kind === "share" && state.data.ordinal
+      ? h("span", { class: "tip-measure" }, `${measureName(state, indexOf(state.data, state.mode.id))}: `, h("b", {}, percent(valueOf(state.data, values, indexOf(state.data, state.mode.id)), state.locale)))
+      : null,
     values ? shareBar(state, values) : null,
     values ? shareList(state, values, 4) : h("p", { class: "muted" }, t(state.locale, "noData")),
   );
@@ -202,6 +304,42 @@ function showTip(state: State, tip: HTMLElement, code: string | null, event: Poi
   tip.style.transform = `translate(${Math.max(8, left)}px, ${top}px)`;
 }
 
+/**
+ * 項目を選ぶ部品。よく見る項目（featured）はボタン、残りは選択の欄。
+ * extra はボタンの後ろに足すもの（地図の「いちばん多いもの」）
+ */
+function categoryPicker(
+  state: State,
+  options: { label: string; current: string | null; key: string; onPick: (id: string) => void; extra?: HTMLButtonElement[] },
+): HTMLElement {
+  const { data, locale } = state;
+  const wrap = h("div", { class: "picker" });
+  const group = h("div", { class: "segmented", role: "group", "aria-label": options.label });
+  for (const i of featuredIndexes(state)) {
+    const id = data.categories[i].id;
+    const b = h("button", { type: "button", "aria-pressed": String(options.current === id), "data-key": `${options.key}-${id}` }, data.ordinal ? measureName(state, i) : shareLabel(state, i));
+    b.addEventListener("click", () => options.onPick(id));
+    group.append(b);
+  }
+  for (const b of options.extra ?? []) group.append(b);
+  wrap.append(group);
+  const rest = data.categories.map((c, i) => ({ c, i })).filter(({ c, i }) => i < lastIndex(data) && !data.featured.includes(c.id));
+  if (rest.length) {
+    const select = h("select", { "aria-label": t(locale, "otherItems"), "data-key": `${options.key}-select`, class: rest.some(({ c }) => c.id === options.current) ? "active" : "" });
+    select.append(h("option", { value: "" }, t(locale, "otherItems")));
+    for (const { c, i } of [...rest].reverse()) {
+      const o = h("option", { value: c.id }, measureName(state, i));
+      if (c.id === options.current) o.selected = true;
+      select.append(o);
+    }
+    select.addEventListener("change", () => {
+      if (select.value) options.onPick(select.value);
+    });
+    wrap.append(select);
+  }
+  return wrap;
+}
+
 // ---- 画面 ----
 
 interface View {
@@ -219,15 +357,8 @@ function stop() {
   view?.refresh();
 }
 
-function render(state: State) {
-  stop();
-  const { locale, data } = state;
-  document.documentElement.lang = locale;
-  document.title = `${t(locale, "topicTitle")} — sharemap`;
-  const allYears = years(data);
-  const countryCodes = [...state.atlas.countries.keys()].filter((c) => data.series[c]);
-
-  // ---- 上の帯 ----
+function renderChrome(state: State) {
+  const { locale } = state;
   const toggle = h("div", { class: "segmented", role: "group", "aria-label": "Language" });
   for (const [code, text] of [
     ["ja", "日本語"],
@@ -251,11 +382,33 @@ function render(state: State) {
     storage("sharemap.theme", next);
     render(state);
   });
-  document.querySelector("#top")!.replaceChildren(
+  const nav = h("nav", { class: "topics", "aria-label": t(locale, "topicsLabel") });
+  for (const info of TOPICS) {
+    const active = info.id === state.topic.id;
+    const a = h("a", { class: `topic${active ? " active" : ""}`, href: `#topic=${info.id}` }, info.nav[locale]);
+    if (active) a.setAttribute("aria-current", "page");
+    nav.append(a);
+  }
+  fill(
+    document.querySelector("#top")!,
     h("a", { class: "brand", href: "#" }, h("span", { class: "logo", "aria-hidden": "true" }), "sharemap"),
-    h("nav", { class: "topics", "aria-label": "Topics" }, h("a", { class: "topic active", href: "#", "aria-current": "page" }, t(locale, "topicTitle"))),
+    nav,
     h("div", { class: "top-actions" }, toggle, theme),
   );
+  // 選んでいる題目が、横に流れる帯の外に隠れないようにする
+  nav.querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "center" });
+  document.querySelector("#credit")!.replaceChildren(h("p", {}, t(locale, "credit")), h("p", {}, t(locale, "disclaimer")));
+}
+
+function render(state: State) {
+  stop();
+  const { locale, data, topic } = state;
+  document.documentElement.lang = locale;
+  document.title = `${topic.title[locale]} — sharemap`;
+  renderChrome(state);
+  const allYears = years(data);
+  const countryCodes = [...state.atlas.countries.keys()].filter((c) => data.series[c]);
+  const topicName = topic.title[locale];
 
   // ---- 見出しと数 ----
   const worldStats = h("div", { class: "stat-world" });
@@ -263,8 +416,8 @@ function render(state: State) {
     "section",
     { class: "hero" },
     h("p", { class: "eyebrow" }, "sharemap · ", t(locale, "tagline")),
-    h("h1", {}, t(locale, "topicTitle")),
-    h("p", { class: "lead" }, t(locale, "topicLead")),
+    h("h1", {}, topicName),
+    h("p", { class: "lead" }, topic.lead[locale]),
     h(
       "div",
       { class: "stats" },
@@ -279,7 +432,7 @@ function render(state: State) {
   const tip = h("div", { class: "map-tip", role: "status" });
   tip.hidden = true;
   const map = worldMap(state.atlas, {
-    label: t(locale, "mapLabel", { year: state.year }),
+    label: t(locale, "mapLabel", { year: state.year, topic: topicName }),
     countryName: (code) => placeName(state, code),
     onHover: (code, e) => showTip(state, tip, code, e),
     onSelect: (code) => {
@@ -292,19 +445,7 @@ function render(state: State) {
     zoomReset: t(locale, "zoomReset"),
   });
 
-  const modes = h("div", { class: "segmented modes", role: "group", "aria-label": t(locale, "modeLabel") });
-  const modeButtons = (["ios", "android", "leader"] as const).map((mode) => {
-    const key = mode === "ios" ? "modeIos" : mode === "android" ? "modeAndroid" : "modeLeader";
-    const b = h("button", { type: "button" }, t(locale, key));
-    b.addEventListener("click", () => {
-      state.mode = mode;
-      writeHash(state);
-      refresh();
-    });
-    modes.append(b);
-    return [mode, b] as const;
-  });
-
+  const modesBox = h("div", { class: "modes" });
   const bigYear = h("div", { class: "big-year", "aria-hidden": "true" });
   map.element.append(bigYear);
   const legend = h("div", { class: "legend" });
@@ -330,7 +471,7 @@ function render(state: State) {
     // 狭い幅では 4 年おきと最後の年だけ、広い幅では 2 年おきと最後の年に字を出す
     const kind = last || i % 4 === 0 ? "major" : i % 2 === 0 && allYears.length - 1 - i >= 2 ? "minor" : "dot";
     const b = h("button", { type: "button", tabindex: "-1", class: kind }, kind === "dot" ? "·" : `’${String(year).slice(2)}`);
-    b.style.left = `${(i / (allYears.length - 1)) * 100}%`;
+    b.style.left = `${allYears.length === 1 ? 50 : (i / (allYears.length - 1)) * 100}%`;
     b.addEventListener("click", () => {
       stop();
       state.year = year;
@@ -346,43 +487,40 @@ function render(state: State) {
       return;
     }
     if (state.year >= data.lastYear) state.year = data.firstYear;
-    refresh();
-    timer = window.setInterval(() => {
-      if (state.year >= data.lastYear) {
-        stop();
-        return;
-      }
-      state.year += 1;
-      writeHash(state);
-      refresh();
-    }, reducedMotion() ? 1400 : 1000);
+    timer = window.setInterval(
+      () => {
+        if (state.year >= data.lastYear) {
+          stop();
+          return;
+        }
+        state.year += 1;
+        writeHash(state);
+        refresh();
+      },
+      reducedMotion() ? 1400 : 1000,
+    );
     refresh();
   });
   const timeline = h("div", { class: "timeline" }, play, h("div", { class: "track" }, slider, ticks));
-
   const readout = h("div", { class: "readout", "aria-live": "polite" });
 
   const mapCard = h(
     "section",
-    { class: "map-card", "aria-label": t(locale, "topicTitle") },
-    h("div", { class: "map-toolbar" }, modes, h("p", { class: "hint" }, t(locale, "mapHint"))),
+    { class: "map-card", "aria-label": topicName },
+    h("div", { class: "map-toolbar" }, modesBox, h("p", { class: "hint" }, t(locale, "mapHint"))),
     map.element,
     legend,
     timeline,
     readout,
   );
 
-  // ---- 国の移り変わり ----
   const detail = h("section", { class: "detail", id: "detail" });
-
-  // ---- 大陸ごと ----
   const continents = h("div", { class: "continents" });
-
-  // ---- ランキング ----
   const rankingBox = h("section", { class: "ranking", id: "ranking" });
 
   // ---- データについて ----
-  const month = monthName(Number(data.through.slice(5, 7)), locale);
+  const month = partialMonth(data);
+  const isStatCounter = topic.id !== INTERNET;
   const about = h(
     "section",
     { class: "about" },
@@ -390,33 +528,43 @@ function render(state: State) {
     h(
       "ul",
       {},
-      h("li", {}, t(locale, "about1")),
-      h("li", {}, t(locale, "about2", { year: data.lastYear, month })),
-      h("li", {}, t(locale, "about3")),
-      h("li", {}, t(locale, "about4")),
+      h("li", {}, topic.measure[locale]),
+      month !== null ? h("li", {}, t(locale, "about2", { year: data.lastYear, month: monthName(month, locale) })) : null,
+      h("li", {}, t(locale, "aboutMonthly")),
+      isStatCounter ? h("li", {}, t(locale, "about3")) : null,
+      data.ordinal ? h("li", {}, t(locale, "aboutOrdinal")) : isStatCounter ? h("li", {}, t(locale, "aboutOther")) : null,
+      topic.users ? h("li", {}, t(locale, "aboutUsers")) : null,
     ),
     h("h3", {}, t(locale, "sources")),
     h(
       "ul",
       { class: "sources" },
-      h("li", {}, h("a", { href: "https://gs.statcounter.com/os-market-share/mobile/worldwide", rel: "noopener" }, "StatCounter Global Stats — Mobile Operating System Market Share"), " (CC BY-SA 3.0)"),
-      h("li", {}, h("a", { href: "https://data.worldbank.org/indicator/SP.POP.TOTL", rel: "noopener" }, "World Bank — Population, total; country classifications"), " (CC BY 4.0)"),
+      h("li", {}, h("a", { href: topic.source.url, rel: "noopener" }, topic.source.name), ` (${topic.source.license})`),
+      h("li", {}, h("a", { href: "https://data.worldbank.org/indicator/SP.POP.TOTL", rel: "noopener" }, "World Bank — Population, total; Individuals using the Internet; country classifications"), " (CC BY 4.0)"),
       h("li", {}, h("a", { href: "https://github.com/iHideck/geojson", rel: "noopener" }, "iHideck/geojson"), " — Made with Natural Earth"),
     ),
     h("p", { class: "muted" }, t(locale, "fetched", { date: data.fetched })),
   );
 
-  const root = document.querySelector<HTMLElement>("#app")!;
-  root.replaceChildren(
+  const aggregatesTitle = data.aggregates.some((a) => AGGREGATES[a] && a !== "ww") ? t(locale, "continentsTitle") : t(locale, "regionsTitle");
+  fill(
+    document.querySelector<HTMLElement>("#app")!,
     hero,
     mapCard,
     detail,
-    h("section", { class: "continents-box" }, h("div", { class: "section-head" }, h("h2", {}, t(locale, "continentsTitle")), h("span", {}, t(locale, "continentsHint"))), continents),
+    data.aggregates.length > 1
+      ? h("section", { class: "continents-box" }, h("div", { class: "section-head" }, h("h2", {}, aggregatesTitle), h("span", {}, t(locale, "continentsHint"))), continents)
+      : null,
     rankingBox,
     about,
   );
   document.body.append(tip);
-  document.querySelector("#credit")!.replaceChildren(h("p", {}, t(locale, "credit")), h("p", {}, t(locale, "disclaimer")));
+
+  const pickMode = (mode: Mode) => {
+    state.mode = mode;
+    writeHash(state);
+    refresh();
+  };
 
   // ---- 状態に合わせて、変わる所だけを描き直す ----
   let shownPlace = "";
@@ -425,9 +573,24 @@ function render(state: State) {
   function refresh() {
     const { year } = state;
     map.paint((code) => fillOf(state, code));
-    map.select(AGGREGATES[state.place] ? null : state.place);
-    map.element.querySelector("svg")?.setAttribute("aria-label", t(locale, "mapLabel", { year }));
-    for (const [mode, b] of modeButtons) b.setAttribute("aria-pressed", String(state.mode === mode));
+    map.select(data.series[state.place] && !state.atlas.countries.has(state.place) ? null : state.place);
+    map.element.querySelector("svg")?.setAttribute("aria-label", t(locale, "mapLabel", { year, topic: topicName }));
+
+    const leader = h("button", { type: "button", "aria-pressed": String(state.mode.kind === "leader"), "data-key": "mode-leader" }, t(locale, "leader"));
+    leader.addEventListener("click", () => pickMode({ kind: "leader" }));
+    const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.key;
+    fill(
+      modesBox,
+      categoryPicker(state, {
+        label: t(locale, "modeLabel"),
+        current: state.mode.kind === "share" ? state.mode.id : null,
+        key: "mode",
+        onPick: (id) => pickMode({ kind: "share", id }),
+        extra: data.leader ? [leader] : [],
+      }),
+    );
+    if (focusKey?.startsWith("mode")) modesBox.querySelector<HTMLElement>(`[data-key="${focusKey}"]`)?.focus({ preventScroll: true });
+
     slider.value = String(year);
     slider.setAttribute("aria-valuetext", yearTitle(state, year));
     [...ticks.children].forEach((b, i) => b.classList.toggle("active", allYears[i] === year));
@@ -437,27 +600,30 @@ function render(state: State) {
     fill(
       bigYear,
       h("b", {}, String(year)),
-      year === data.lastYear ? h("span", {}, t(locale, "partial", { month })) : null,
+      year === data.lastYear && month !== null ? h("span", {}, t(locale, "partial", { month: monthName(month, locale) })) : null,
     );
 
     // 世界の数
-    const world = sharesAt(data, "ww", year) ?? [];
-    const ios = indexOf(state, "ios");
-    const android = indexOf(state, "android");
-    worldStats.replaceChildren(
+    const world = sharesAt(data, "ww", year);
+    fill(
+      worldStats,
       h("span", { class: "stat-caption" }, t(locale, "worldIn", { year })),
       h(
         "div",
         { class: "stat-pair" },
-        h("div", { class: "stat" }, h("b", {}, percent(world[ios] ?? null, locale, 0)), h("span", {}, h("i", { class: "dot", style: `--c: ${colorOf("ios")}` }), "iOS")),
-        h("div", { class: "stat" }, h("b", {}, percent(world[android] ?? null, locale, 0)), h("span", {}, h("i", { class: "dot", style: `--c: ${colorOf("android")}` }), "Android")),
+        ...featuredIndexes(state).map((i) =>
+          h(
+            "div",
+            { class: "stat" },
+            h("b", {}, percent(world ? valueOf(data, world, i) : null, locale, 0)),
+            h("span", {}, h("i", { class: "dot", style: `--c: ${colorOf(data, i)}` }), measureName(state, i)),
+          ),
+        ),
       ),
     );
 
     renderLegend(state, legend);
-    renderReadout(state, readout, () => {
-      document.querySelector("#detail")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
-    });
+    renderReadout(state, readout);
     if (shownPlace !== state.place || shownYear !== year || shownTable !== state.showTable) {
       renderDetail(state, detail, refresh);
       renderContinents(state, continents, refresh);
@@ -472,40 +638,46 @@ function render(state: State) {
   refresh();
 }
 
+const scrollToDetail = () => document.querySelector("#detail")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+
 function renderLegend(state: State, legend: HTMLElement) {
-  const { locale } = state;
-  if (state.mode === "leader") {
-    legend.replaceChildren(
+  const { locale, data } = state;
+  if (state.mode.kind === "leader") {
+    const [f0, f1] = featuredIndexes(state);
+    fill(
+      legend,
       h(
         "ul",
         { class: "swatches" },
-        h("li", { style: "--c: var(--lead-ios)" }, "iOS"),
-        h("li", { style: "--c: var(--lead-android)" }, "Android"),
-        h("li", { style: "--c: var(--lead-older)" }, t(locale, "olderOs")),
+        f0 !== undefined ? h("li", { style: "--c: var(--lead-1)" }, categoryName(state, f0)) : null,
+        f1 !== undefined ? h("li", { style: "--c: var(--lead-2)" }, categoryName(state, f1)) : null,
+        h("li", { style: "--c: var(--lead-older)" }, t(locale, "otherLeaders")),
         h("li", { class: "empty-swatch" }, t(locale, "noData")),
       ),
-      h("span", { class: "muted" }, locale === "ja" ? "濃いほど、その OS のシェアが高い" : "Darker means a larger share"),
+      h("span", { class: "muted" }, t(locale, "darker")),
     );
     return;
   }
-  const name = state.mode === "ios" ? "iOS" : "Android";
-  legend.replaceChildren(
+  const index = indexOf(data, state.mode.id);
+  const seq = index === featuredIndexes(state)[1] ? 2 : 1;
+  fill(
+    legend,
     h(
       "div",
       { class: "ramp" },
-      h("span", { class: "ramp-title" }, locale === "ja" ? `${name} のシェア` : `${name} share`),
-      h("span", { class: "ramp-bar", style: `--c: var(--seq-${state.mode})` }),
+      h("span", { class: "ramp-title" }, data.ordinal ? measureName(state, index) : shareLabel(state, index)),
+      h("span", { class: "ramp-bar", style: `--c: var(--seq-${seq})` }),
       h("span", { class: "ramp-ticks" }, ...[0, 25, 50, 75, 100].map((v) => h("span", {}, `${v}%`))),
     ),
     h("ul", { class: "swatches" }, h("li", { class: "empty-swatch" }, t(locale, "noData"))),
   );
 }
 
-function renderReadout(state: State, readout: HTMLElement, goDetail: () => void) {
+function renderReadout(state: State, readout: HTMLElement) {
   const { locale } = state;
   const values = sharesAt(state.data, state.place, state.year);
   const more = h("button", { type: "button", class: "link" }, `${t(locale, "detailTitle", { place: placeName(state, state.place) })} ↓`);
-  more.addEventListener("click", goDetail);
+  more.addEventListener("click", scrollToDetail);
   fill(
     readout,
     h("div", { class: "readout-head" }, h("strong", {}, `${flag(state.place)} ${placeName(state, state.place)}`), h("span", { class: "muted" }, yearTitle(state, state.year))),
@@ -546,7 +718,7 @@ function renderDetail(state: State, box: HTMLElement, refresh: () => void) {
   actions.append(tableToggle);
 
   const series = seriesOf(state);
-  // 一度も出てこない項目は、凡例に出さない
+  // 一度も出てこない項目は、凡例と表に出さない
   const used = series.map((_, k) => rows.some((r) => (r?.[k] ?? 0) >= 0.5));
   const legend = h("ul", { class: "swatches" }, ...series.filter((_, k) => used[k]).map((s) => h("li", { style: `--c: ${s.color}` }, s.name)));
 
@@ -576,7 +748,7 @@ function renderDetail(state: State, box: HTMLElement, refresh: () => void) {
     );
   } else {
     body = stackChart({
-      label: t(locale, "chartLabel", { place: name }),
+      label: t(locale, "chartLabel", { place: name, topic: state.topic.title[locale] }),
       years: years(data),
       rows,
       series,
@@ -592,13 +764,9 @@ function renderDetail(state: State, box: HTMLElement, refresh: () => void) {
     });
   }
 
-  box.replaceChildren(
-    h(
-      "div",
-      { class: "section-head" },
-      h("div", {}, h("h2", {}, `${flag(state.place)} ${t(locale, "detailTitle", { place: name })}`.trim()), meta),
-      actions,
-    ),
+  fill(
+    box,
+    h("div", { class: "section-head" }, h("div", {}, h("h2", {}, `${flag(state.place)} ${t(locale, "detailTitle", { place: name })}`.trim()), meta), actions),
     body,
     legend,
     h("p", { class: "hint" }, t(locale, "detailHint")),
@@ -608,28 +776,23 @@ function renderDetail(state: State, box: HTMLElement, refresh: () => void) {
 function renderContinents(state: State, box: HTMLElement, refresh: () => void) {
   const { locale, data } = state;
   const series = seriesOf(state);
+  const featured = featuredIndexes(state);
   box.replaceChildren(
-    ...Object.keys(AGGREGATES).map((code) => {
+    ...data.aggregates.map((code) => {
       const card = h("div", { class: `continent${state.place === code ? " selected" : ""}` });
-      const button = h("button", { type: "button", class: "continent-name", "aria-pressed": String(state.place === code) }, label(AGGREGATES, code, locale));
+      const button = h("button", { type: "button", class: "continent-name", "aria-pressed": String(state.place === code) }, placeName(state, code));
       const values = sharesAt(data, code, state.year);
-      const ios = indexOf(state, "ios");
-      const android = indexOf(state, "android");
       button.addEventListener("click", () => {
         state.place = code;
         writeHash(state);
         refresh();
-        document.querySelector("#detail")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+        scrollToDetail();
       });
+      const summary = values ? featured.map((i) => `${measureName(state, i)} ${percent(valueOf(data, values, i), locale, 0)}`).join(" · ") : "";
       card.append(
-        h(
-          "div",
-          { class: "continent-head" },
-          button,
-          values ? h("span", { class: "muted" }, `iOS ${percent(values[ios], locale, 0)} · Android ${percent(values[android], locale, 0)}`) : null,
-        ),
+        h("div", { class: "continent-head" }, button, summary ? h("span", { class: "muted" }, summary) : null),
         stackChart({
-          label: t(locale, "chartLabel", { place: label(AGGREGATES, code, locale) }),
+          label: t(locale, "chartLabel", { place: placeName(state, code), topic: state.topic.title[locale] }),
           years: years(data),
           rows: years(data).map((y) => sharesAt(data, code, y)),
           series,
@@ -648,25 +811,27 @@ function renderContinents(state: State, box: HTMLElement, refresh: () => void) {
 function renderRanking(state: State, box: HTMLElement, refresh: () => void) {
   const { locale, data, rank } = state;
   const focus = (document.activeElement as HTMLElement | null)?.dataset?.key;
-  const index = rank.index;
-  const other = index === indexOf(state, "ios") ? indexOf(state, "android") : indexOf(state, "ios");
+  const index = indexOf(data, rank.id);
+  const value = (values: number[]) => valueOf(data, values, index);
+  const featured = featuredIndexes(state);
+  // 比べる列: 並べている項目と別の、よく見る項目
+  const other = featured.find((i) => i !== index);
+  const hasUsers = Boolean(state.topic.users);
   const codes = [...state.atlas.countries.keys()].filter((c) => data.series[c]);
-  const rows = ranking(data, state.countries, codes, { year: state.year, index, span: SPAN, region: rank.region, minPopulation: rank.big ? BIG : 0 });
-  const key = (r: Row) => (rank.sort === "value" ? r.value : rank.sort === "change" ? (r.change ?? -Infinity) : (r.population ?? -Infinity));
-  rows.sort((a, b) => (rank.desc ? key(b) - key(a) : key(a) - key(b)) || b.value - a.value);
+  const rows = ranking(data, state.countries, codes, { year: state.year, value, span: SPAN, region: rank.region, minPopulation: rank.big ? BIG : 0 }).map((r) => ({
+    ...r,
+    users: hasUsers ? usersOf(state, r.code, state.year, r.value) : null,
+  }));
+  const keyOf = (r: Row & { users: number | null }) =>
+    rank.sort === "value" ? r.value : rank.sort === "change" ? (r.change ?? -Infinity) : rank.sort === "users" ? (r.users ?? -Infinity) : (r.population ?? -Infinity);
+  rows.sort((a, b) => (rank.desc ? keyOf(b) - keyOf(a) : keyOf(a) - keyOf(b)) || b.value - a.value);
   const shown = rank.expanded ? rows : rows.slice(0, TOP);
   const update = (patch: Partial<State["rank"]>) => {
     state.rank = { ...state.rank, ...patch };
     refresh();
   };
 
-  const by = h("div", { class: "segmented", role: "group", "aria-label": t(locale, "sortBy") });
-  for (const id of ["ios", "android"]) {
-    const i = indexOf(state, id);
-    const b = h("button", { type: "button", "aria-pressed": String(index === i), "data-key": `rank-${id}` }, id === "ios" ? "iOS" : "Android");
-    b.addEventListener("click", () => update({ index: i, sort: "value", desc: true }));
-    by.append(b);
-  }
+  const by = categoryPicker(state, { label: t(locale, "sortBy"), current: rank.id, key: "rank", onPick: (id) => update({ id, sort: "value", desc: true }) });
   const region = h("select", { "aria-label": t(locale, "allRegions"), "data-key": "rank-region" });
   region.append(h("option", { value: "" }, t(locale, "allRegions")));
   for (const [code, name] of Object.entries(REGIONS)) {
@@ -679,15 +844,13 @@ function renderRanking(state: State, box: HTMLElement, refresh: () => void) {
   big.checked = rank.big;
   big.addEventListener("change", () => update({ big: big.checked }));
 
-  const sortHeader = (text: string, sort: SortKey) => {
+  const sortHeader = (text: string, sort: SortKey, cls = "num") => {
     const active = rank.sort === sort;
     const b = h("button", { type: "button", class: `sort${active ? " active" : ""}`, "data-key": `sort-${sort}` }, text, active ? (rank.desc ? " ↓" : " ↑") : "");
     b.addEventListener("click", () => update({ sort, desc: active ? !rank.desc : true }));
-    return h("th", { scope: "col", "aria-sort": active ? (rank.desc ? "descending" : "ascending") : "none", class: sort === "population" ? "num pop" : "num" }, b);
+    return h("th", { scope: "col", "aria-sort": active ? (rank.desc ? "descending" : "ascending") : "none", class: cls }, b);
   };
-  const mainName = categoryName(state, index);
-  const otherName = categoryName(state, other);
-  const color = colorOf(data.categories[index].id);
+  const color = data.ordinal ? "var(--ord-new)" : colorOf(data, index);
   const yearIndex = state.year - data.firstYear;
 
   const table = h(
@@ -701,11 +864,12 @@ function renderRanking(state: State, box: HTMLElement, refresh: () => void) {
         {},
         h("th", { scope: "col", class: "num" }, t(locale, "rank")),
         h("th", { scope: "col" }, t(locale, "country")),
-        sortHeader(mainName, "value"),
-        h("th", { scope: "col", class: "num other-col" }, otherName),
+        sortHeader(measureName(state, index), "value"),
+        other !== undefined ? h("th", { scope: "col", class: "num other-col" }, measureName(state, other)) : null,
         sortHeader(t(locale, "change", { n: SPAN }), "change"),
         h("th", { scope: "col", class: "trend" }, t(locale, "trend", { from: data.firstYear, to: data.lastYear })),
-        sortHeader(t(locale, "population"), "population"),
+        hasUsers ? sortHeader(t(locale, "users"), "users", "num users-col") : null,
+        sortHeader(t(locale, "population"), "population", "num pop"),
       ),
     ),
     h(
@@ -718,16 +882,21 @@ function renderRanking(state: State, box: HTMLElement, refresh: () => void) {
           state.place = r.code;
           writeHash(state);
           refresh();
-          document.querySelector("#detail")?.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+          scrollToDetail();
         });
-        const trend = years(data).map((y) => sharesAt(data, r.code, y)?.[index] ?? null);
-        tr.append(
+        const trend = years(data).map((y) => {
+          const v = sharesAt(data, r.code, y);
+          return v ? value(v) : null;
+        });
+        fill(
+          tr,
           h("td", { class: "num muted" }, String(i + 1)),
           h("td", { class: "name" }, name),
           h("td", { class: "num value" }, h("span", { class: "bar", style: `--w: ${r.value}%; --c: ${color}` }), h("b", {}, percent(r.value, locale))),
-          h("td", { class: "num other-col muted" }, percent(r.values[other], locale)),
+          other !== undefined ? h("td", { class: "num other-col muted" }, percent(valueOf(data, r.values, other), locale)) : null,
           h("td", { class: `num change ${r.change === null ? "" : r.change > 0.05 ? "up" : r.change < -0.05 ? "down" : ""}` }, signed(r.change, locale)),
           h("td", { class: "trend" }, sparkline(trend, color, yearIndex)),
+          hasUsers ? h("td", { class: "num users-col" }, compactPopulation(r.users === null ? null : Math.round(r.users), locale)) : null,
           h("td", { class: "num pop muted" }, compactPopulation(r.population, locale)),
         );
         return tr;
@@ -742,14 +911,33 @@ function renderRanking(state: State, box: HTMLElement, refresh: () => void) {
     footer.append(more);
   }
 
-  box.replaceChildren(
+  fill(
+    box,
     h("div", { class: "section-head" }, h("h2", {}, t(locale, "rankingTitle")), h("span", { class: "muted" }, yearTitle(state, state.year))),
-    h("p", { class: "lead small" }, t(locale, "rankingLead", { year: state.year })),
+    h("p", { class: "lead small" }, t(locale, hasUsers ? "rankingLeadUsers" : "rankingLead", { year: state.year })),
     h("div", { class: "rank-controls" }, by, region, h("label", { class: "check" }, big, t(locale, "bigOnly"))),
     rows.length ? h("div", { class: "table-wrap" }, table) : h("p", { class: "empty" }, t(locale, "noRows")),
     footer,
   );
   if (focus) box.querySelector<HTMLElement>(`[data-key="${focus}"]`)?.focus({ preventScroll: true });
+}
+
+/** URL の題目に合わせて読み込み、描き直す。題目が同じなら、変わる所だけを描き直す */
+async function follow(state: State) {
+  const hash = parseHash();
+  if (hash.topic !== state.topic.id) {
+    stop();
+    const info = topicInfo(hash.topic);
+    state.data = await loadWithDeps(state, info);
+    state.topic = info;
+    applyHash(state, hash);
+    writeHash(state);
+    render(state);
+    window.scrollTo({ top: 0 });
+    return;
+  }
+  applyHash(state, hash);
+  view?.refresh();
 }
 
 async function main() {
@@ -758,32 +946,36 @@ async function main() {
   const savedLocale = storage("sharemap.locale");
   const locale: Locale = savedLocale === "ja" || savedLocale === "en" ? savedLocale : navigator.language.startsWith("en") ? "en" : "ja";
 
+  const hash = parseHash();
+  const topic = topicInfo(hash.topic);
+  const loaded = new Map<string, TopicData>();
   const [data, countries, topology] = await Promise.all([
-    json<TopicData>(`data/${TOPIC}.json`),
+    loadWithDeps({ loaded }, topic),
     json<Countries>("data/countries.json"),
     json<Topology>("geojson/world/countries/50m.topojson"),
   ]);
   const state: State = {
     locale,
+    topic,
     data,
+    loaded,
     countries,
     atlas: atlasFromTopology(topology),
     year: data.lastYear,
-    mode: "ios",
+    mode: { kind: "share", id: data.featured[0] },
     place: "ww",
-    rank: { index: data.categories.findIndex((c) => c.id === "ios"), region: null, big: true, sort: "value", desc: true, expanded: false },
+    rank: { id: data.featured[0], region: null, big: true, sort: "value", desc: true, expanded: false },
     showTable: false,
   };
-  readHash(state);
+  applyHash(state, hash);
   window.addEventListener("hashchange", () => {
-    readHash(state);
-    view?.refresh();
+    follow(state).catch(showError);
   });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => render(state));
   render(state);
 }
 
-main().catch((error: unknown) => {
+function showError(error: unknown) {
   console.error(error);
   const app = document.querySelector("#app")!;
   const reload = document.createElement("button");
@@ -796,4 +988,6 @@ main().catch((error: unknown) => {
   p.textContent = t(locale, "loadError");
   app.replaceChildren(p, reload);
   app.classList.add("error");
-});
+}
+
+main().catch(showError);

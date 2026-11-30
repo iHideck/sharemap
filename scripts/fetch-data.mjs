@@ -1,42 +1,71 @@
-// StatCounter のシェアと World Bank の国の区分・人口を取り、public/data/ に書き出す。
+// StatCounter のシェアと World Bank の国の区分・人口・指標を取り、public/data/ に書き出す。
 //
-//   npm run data              取ってから書き出す（取り済みの CSV は .cache/ から読む）
-//   npm run data -- --fresh   .cache/ を使わずに取り直す
+//   npm run data                     取ってから書き出す（取り済みの値は .cache/ から読む）
+//   npm run data -- --fresh          .cache/ を使わずに取り直す
+//   npm run data -- --only=<題目>    1 つの題目だけ（countries.json も書き直す）
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { feature } from "topojson-client";
 import { TOPICS } from "./topics.mjs";
-import { buildTopic, parseCsv } from "./shares.mjs";
+import { buildIndicatorTopic, buildTopic, parseCsv } from "./shares.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cacheDir = join(root, ".cache");
 const outDir = join(root, "public", "data");
 const fresh = process.argv.includes("--fresh");
+const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
 const FIRST_YEAR = 2010;
 const now = new Date();
 const lastYear = now.getUTCFullYear();
 // StatCounter の大陸のコード。世界全体は ww
-const AGGREGATES = ["ww", "af", "as", "eu", "na", "sa", "oc"];
+const STATCOUNTER_AGGREGATES = ["ww", "as", "eu", "na", "sa", "af", "oc"];
+// World Bank の世界と地域（すべての所得の層）。世界は ww にそろえる
+const WORLDBANK_AGGREGATES = { WLD: "ww", EAS: "EAS", ECS: "ECS", LCN: "LCN", MEA: "MEA", NAC: "NAC", SAS: "SAS", SSF: "SSF" };
+// StatCounter に同時に頼む数。1 件に数秒かかるので並べるが、相手に負担をかけないよう少なくする
+const CONCURRENCY = 4;
+
+// World Bank が載せていない国。人口は、その国の役所の発表
+const SUPPLEMENTS = {
+  // 内政部の 2025 年末の人口（https://focustaiwan.tw/society/202601090009）
+  TW: { region: "EAS", population: 23_299_132, populationYear: 2025 },
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function cached(path, url, { delay = 0 } = {}) {
+async function cached(path, url) {
   const file = join(cacheDir, path);
   if (!fresh && existsSync(file)) return readFile(file, "utf8");
-  if (delay) await sleep(delay);
   for (let attempt = 1; ; attempt++) {
     const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (compatible; sharemap data build)" } });
     if (res.ok) {
       const text = await res.text();
       await mkdir(dirname(file), { recursive: true });
       await writeFile(file, text);
+      await sleep(500);
       return text;
     }
     if (attempt >= 3) throw new Error(`${url}: ${res.status}`);
-    await sleep(2000 * attempt);
+    await sleep(3000 * attempt);
   }
+}
+
+/** jobs を、同時に limit 個ずつ流す */
+async function pool(jobs, limit) {
+  const results = new Array(jobs.length);
+  let next = 0;
+  let done = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        results[i] = await jobs[i]();
+        if (++done % 50 === 0) console.log(`  ${done}/${jobs.length}`);
+      }
+    }),
+  );
+  return results;
 }
 
 function statcounterUrl(topic, region) {
@@ -46,7 +75,7 @@ function statcounterUrl(topic, region) {
     statType_hidden: topic.statType,
     region_hidden: region,
     granularity: "yearly",
-    statType: topic.statLabel,
+    statType: topic.statType,
     fromYear: String(FIRST_YEAR),
     toYear: String(lastYear),
     csv: "1",
@@ -65,56 +94,64 @@ async function countryCodes() {
   return [...codes].sort();
 }
 
-/** World Bank の国の区分（地域）と、値のあるいちばん新しい年の人口 */
-async function worldBank() {
-  const countries = JSON.parse(await cached("worldbank/countries.json", "https://api.worldbank.org/v2/country?format=json&per_page=400"))[1];
-  const pop = JSON.parse(
-    await cached("worldbank/population.json", "https://api.worldbank.org/v2/country/all/indicator/SP.POP.TOTL?format=json&per_page=20000&date=2015:2030"),
-  )[1];
-  const byIso3 = new Map(countries.filter((c) => c.region.id !== "NA").map((c) => [c.id, c]));
-  const out = {};
-  for (const c of byIso3.values()) {
-    const code = c.iso2Code === "XK" ? "XK" : c.iso2Code;
-    out[code] = { region: c.region.id };
+async function worldBankCountries() {
+  const list = JSON.parse(await cached("worldbank/countries.json", "https://api.worldbank.org/v2/country?format=json&per_page=400"))[1];
+  /** ISO 3166-1 alpha-3（と World Bank の地域のコード）→ サイトで使うコード */
+  const codeOf = new Map();
+  for (const c of list) {
+    if (c.region.id !== "NA") codeOf.set(c.id, c.iso2Code);
+    else if (WORLDBANK_AGGREGATES[c.id]) codeOf.set(c.id, WORLDBANK_AGGREGATES[c.id]);
   }
-  for (const p of pop) {
-    const c = byIso3.get(p.countryiso3code);
-    // 全部の年が新しい順に来るので、いちばん新しい年だけを残す
-    if (!c || p.value == null || out[c.iso2Code].populationYear >= Number(p.date)) continue;
-    out[c.iso2Code].population = p.value;
-    out[c.iso2Code].populationYear = Number(p.date);
+  return { list: list.filter((c) => c.region.id !== "NA"), codeOf };
+}
+
+/** World Bank の指標を、地域のコード → 年 → 値 にする */
+async function worldBankIndicator(indicator, codeOf) {
+  const url = `https://api.worldbank.org/v2/country/all/indicator/${indicator}?format=json&per_page=20000&date=${FIRST_YEAR}:${lastYear}`;
+  const rows = JSON.parse(await cached(`worldbank/${indicator}.json`, url))[1] ?? [];
+  const out = {};
+  for (const r of rows) {
+    const code = codeOf.get(r.countryiso3code) ?? codeOf.get(r.country.id);
+    if (!code || r.value == null) continue;
+    (out[code] ??= {})[Number(r.date)] = r.value;
   }
   return out;
 }
 
-// World Bank が載せていない国。人口は、その国の役所の発表
-const SUPPLEMENTS = {
-  // 内政部の 2025 年末の人口（https://focustaiwan.tw/society/202601090009）
-  TW: { region: "EAS", population: 23_299_132, populationYear: 2025 },
-};
-
 const codes = await countryCodes();
-const wb = { ...(await worldBank()), ...SUPPLEMENTS };
+const wb = await worldBankCountries();
 await mkdir(outDir, { recursive: true });
-for (const topic of TOPICS) {
-  const tables = {};
-  for (const region of [...AGGREGATES, ...codes]) {
-    const text = await cached(`statcounter/${topic.id}/${region}.csv`, statcounterUrl(topic, region), { delay: 700 });
-    tables[region] = parseCsv(text);
-    process.stdout.write(".");
+
+const fetched = now.toISOString().slice(0, 10);
+const through = `${lastYear}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+for (const topic of TOPICS.filter((t) => !only || t.id === only)) {
+  let data;
+  if (topic.source === "worldbank") {
+    const values = await worldBankIndicator(topic.indicator, wb.codeOf);
+    data = buildIndicatorTopic(topic, values, { firstYear: FIRST_YEAR, fetched, aggregates: Object.values(WORLDBANK_AGGREGATES) });
+  } else {
+    const regions = [...STATCOUNTER_AGGREGATES, ...codes];
+    console.log(`${topic.id}: ${regions.length} regions`);
+    const texts = await pool(
+      regions.map((region) => () => cached(`statcounter/${topic.id}/${region}.csv`, statcounterUrl(topic, region))),
+      CONCURRENCY,
+    );
+    const tables = Object.fromEntries(regions.map((region, i) => [region, parseCsv(texts[i])]));
+    data = buildTopic(topic, tables, { firstYear: FIRST_YEAR, lastYear, through, fetched, aggregates: STATCOUNTER_AGGREGATES });
   }
-  process.stdout.write("\n");
-  const data = buildTopic(topic, tables, {
-    firstYear: FIRST_YEAR,
-    lastYear,
-    // 今の年は、取った日の前の月までの値
-    through: `${lastYear}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`,
-    fetched: now.toISOString().slice(0, 10),
-    aggregates: AGGREGATES,
-  });
   await writeFile(join(outDir, `${topic.id}.json`), `${JSON.stringify(data)}\n`);
-  console.log(`${topic.id}: ${Object.keys(data.series).length} regions, categories ${data.categories.map((c) => c.id).join(" ")}`);
+  console.log(`${topic.id}: ${Object.keys(data.series).length} regions, ${data.firstYear}–${data.lastYear}, ${data.categories.map((c) => c.id).join(" ")}`);
 }
-const countries = Object.fromEntries(codes.filter((c) => wb[c]).map((c) => [c, wb[c]]));
-await writeFile(join(outDir, "countries.json"), `${JSON.stringify(countries)}\n`);
-console.log(`countries: ${Object.keys(countries).length} / ${codes.length}`);
+
+// 国の地域と、値のあるいちばん新しい年の人口
+const population = await worldBankIndicator("SP.POP.TOTL", wb.codeOf);
+const countries = {};
+for (const c of wb.list) {
+  const byYear = population[c.iso2Code] ?? {};
+  const year = Math.max(...Object.keys(byYear).map(Number), 0);
+  countries[c.iso2Code] = { region: c.region.id, ...(year ? { population: byYear[year], populationYear: year } : {}) };
+}
+Object.assign(countries, SUPPLEMENTS);
+const picked = Object.fromEntries(codes.filter((c) => countries[c]).map((c) => [c, countries[c]]));
+await writeFile(join(outDir, "countries.json"), `${JSON.stringify(picked)}\n`);
+console.log(`countries: ${Object.keys(picked).length} / ${codes.length}`);
