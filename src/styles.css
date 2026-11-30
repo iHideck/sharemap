@@ -452,11 +452,16 @@ button {
   cursor: pointer;
 }
 
+/* 押したりドラッグしたりすると、地図と国にフォーカスが移る。枠の代わりに国の輪郭を太くする */
+.world-map:focus,
+.country:focus {
+  outline: none;
+}
+
 .country.hover,
 .country:focus-visible {
   stroke: var(--ink);
   stroke-width: 1.2px;
-  outline: none;
 }
 
 .country.selected {
