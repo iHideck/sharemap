@@ -1,0 +1,8 @@
+{
+  "_comment": "国境は iHideck/geojson の版を固定して読む。版を上げたら、npm run boundaries -- --update で sha256 を書き直す",
+  "repository": "iHideck/geojson",
+  "ref": "v0.3.0",
+  "files": {
+    "world/countries/50m.topojson": "8906e42873e2deec0cce866373738366b562f24d4ed25c13415c0a89d86420c9"
+  }
+}

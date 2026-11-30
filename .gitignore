@@ -1,0 +1,8 @@
+node_modules/
+dist/
+# iHideck/geojson から取る国境（npm run boundaries）
+public/geojson/
+.DS_Store
+
+# StatCounter と World Bank から取った元の CSV（npm run data）
+.cache/
