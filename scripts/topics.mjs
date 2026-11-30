@@ -7,7 +7,9 @@
 //   pinned    先頭に固定する項目。残りは、世界での最大のシェアの大きい順に max 個まで
 //   minPeak   世界か大陸のどこかで、ある年にこの割合（%）を超えたものだけを分けて出し、ほかは「そのほか」にまとめる
 //   version   版の題目。列の名前から大きな版の番号を読む関数。古い順に並べ、max で切らない
-//   featured  地図とランキングの最初のボタンに出す項目（名前）。版の題目では、最後の年に多い新しい版から 2 つを選ぶ
+//   rank      recent にすると、分けて出す項目を、最後の 3 年の世界のシェアの大きい順に選ぶ（今の状況を見たい題目）
+//   exclude   その題目に入るはずのない列（パソコンの OS の iOS など）。「そのほか」に入れる
+//   featured  地図とランキングの最初のボタンに出す項目（名前）。版の題目では、最後の年に世界で 10% 以上ある新しい版から 2 つを選ぶ
 
 const ALL = { device: "Desktop & Mobile & Tablet & Console", deviceHidden: "desktop+mobile+tablet+console" };
 const MOBILE = { device: "Mobile", deviceHidden: "mobile" };
@@ -41,6 +43,7 @@ export const TOPICS = [
     statType: "vendor",
     minPeak: 5,
     max: 7,
+    rank: "recent",
     pinned: ["Apple", "Samsung"],
     names: { RIM: { ja: "BlackBerry（RIM）", en: "BlackBerry (RIM)" } },
   },
@@ -94,6 +97,7 @@ export const TOPICS = [
     statType: "browser",
     minPeak: 5,
     max: 7,
+    rank: "recent",
     pinned: ["Chrome", "Safari"],
     merge: { Samsung: "Samsung Internet", "Edge Legacy": "Edge" },
     names: {
@@ -126,6 +130,7 @@ export const TOPICS = [
     statType: "social_media",
     minPeak: 5,
     max: 7,
+    rank: "recent",
     pinned: ["Facebook", "Instagram"],
     names: {
       Twitter: { ja: "X（Twitter）", en: "X (Twitter)" },
@@ -143,6 +148,7 @@ export const TOPICS = [
     max: 7,
     pinned: ["Windows", "macOS"],
     merge: { "OS X": "macOS" },
+    exclude: ["iOS", "Android"],
     names: { "Chrome OS": { ja: "ChromeOS", en: "ChromeOS" } },
   },
   {

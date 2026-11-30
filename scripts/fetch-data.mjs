@@ -18,7 +18,9 @@ const fresh = process.argv.includes("--fresh");
 const only = process.argv.find((a) => a.startsWith("--only="))?.slice(7);
 const FIRST_YEAR = 2010;
 const now = new Date();
-const lastYear = now.getUTCFullYear();
+// 前の月までを、そろった値とする（1 月の初めに、1 日分しか無い年を出さないため）
+const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+const lastYear = lastMonth.getFullYear();
 // StatCounter の大陸のコード。世界全体は ww
 const STATCOUNTER_AGGREGATES = ["ww", "as", "eu", "na", "sa", "af", "oc"];
 // World Bank の世界と地域（すべての所得の層）。世界は ww にそろえる
@@ -107,7 +109,7 @@ async function worldBankCountries() {
 
 /** World Bank の指標を、地域のコード → 年 → 値 にする */
 async function worldBankIndicator(indicator, codeOf) {
-  const url = `https://api.worldbank.org/v2/country/all/indicator/${indicator}?format=json&per_page=20000&date=${FIRST_YEAR}:${lastYear}`;
+  const url = `https://api.worldbank.org/v2/country/all/indicator/${indicator}?format=json&per_page=20000&date=${FIRST_YEAR}:${now.getFullYear()}`;
   const rows = JSON.parse(await cached(`worldbank/${indicator}.json`, url))[1] ?? [];
   const out = {};
   for (const r of rows) {
@@ -122,8 +124,8 @@ const codes = await countryCodes();
 const wb = await worldBankCountries();
 await mkdir(outDir, { recursive: true });
 
-const fetched = now.toISOString().slice(0, 10);
-const through = `${lastYear}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+const fetched = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+const through = `${lastYear}-${String(lastMonth.getMonth() + 1).padStart(2, "0")}`;
 for (const topic of TOPICS.filter((t) => !only || t.id === only)) {
   let data;
   if (topic.source === "worldbank") {

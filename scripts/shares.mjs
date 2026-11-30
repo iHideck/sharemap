@@ -18,7 +18,7 @@ const IGNORED = new Set(["Other", "Unknown"]);
 
 /** 列の名前を、まとめたあとの名前にする。「そのほか」に入れるものは null */
 export function canonicalName(topic, name) {
-  if (IGNORED.has(name)) return null;
+  if (IGNORED.has(name) || topic.exclude?.includes(name)) return null;
   if (topic.version) return topic.version(name)?.name ?? null;
   return topic.merge?.[name] ?? name;
 }
@@ -64,19 +64,34 @@ function peaks(tables, aggregates) {
   return { peak, worldPeak };
 }
 
+/** まとめたあとの版の名前（「iOS 18」「Android 8」）の番号 */
+export function majorOf(name) {
+  return Number(/(\d+)\s*$/.exec(name)?.[1] ?? 0);
+}
+
+/** 世界の、最後の 3 年の平均のシェア */
+function recentWorld(tables) {
+  const table = tables.ww;
+  const out = new Map();
+  if (!table) return out;
+  const years = Object.keys(table.rows).map(Number).sort((a, b) => b - a).slice(0, 3);
+  table.columns.forEach((name, i) => {
+    out.set(name, years.reduce((sum, y) => sum + table.rows[y].values[i], 0) / Math.max(1, years.length));
+  });
+  return out;
+}
+
 /**
  * 分けて出す項目を決める（normalize したあとの表から）。
- * 版の題目は、minPeak を超えた版を古い順に。ほかは pinned を先頭に、残りを世界での最大のシェアの大きい順に max 個まで
+ * 版の題目は、minPeak を超えた版を古い順に。ほかは pinned を先頭に、残りを世界での最大のシェア（rank が recent なら、最後の 3 年の平均）の大きい順に max 個まで
  */
 export function pickCategories(topic, tables, aggregates) {
   const { peak, worldPeak } = peaks(tables, aggregates);
   const passed = [...peak].filter(([, p]) => p >= topic.minPeak).map(([name]) => name);
-  if (topic.version) {
-    const major = (name) => topic.version(name)?.major ?? 0;
-    return passed.sort((a, b) => major(a) - major(b));
-  }
+  if (topic.version) return passed.sort((a, b) => majorOf(a) - majorOf(b));
   const pinned = topic.pinned ?? [];
-  const rest = passed.filter((name) => !pinned.includes(name)).sort((a, b) => (worldPeak.get(b) ?? 0) - (worldPeak.get(a) ?? 0));
+  const score = topic.rank === "recent" ? recentWorld(tables) : worldPeak;
+  const rest = passed.filter((name) => !pinned.includes(name)).sort((a, b) => (score.get(b) ?? 0) - (score.get(a) ?? 0));
   return [...pinned, ...rest].slice(0, topic.max);
 }
 
@@ -135,10 +150,10 @@ export function buildTopic(topic, rawTables, { firstYear, lastYear, through, fet
   ];
   let featured;
   if (topic.version) {
-    // 最後の年に世界で 5% 以上ある版のうち、新しいものから 2 つ
+    // 最後の年に世界で 10% 以上ある版のうち、いちばん新しい版と、その 1 つ前の版
     const last = series.ww?.at(-1) ?? [];
-    const candidates = names.map((n, i) => ({ id: slug(n), v: last[i] ?? 0 })).filter((c) => c.v >= 50);
-    featured = candidates.slice(-2).reverse().map((c) => c.id);
+    const newest = names.reduce((best, _, i) => ((last[i] ?? 0) >= 100 ? i : best), names.length - 1);
+    featured = [newest, newest - 1].filter((i) => i >= 0).map((i) => slug(names[i]));
   } else {
     featured = (topic.featured ?? topic.pinned ?? names).slice(0, 2).map(slug);
   }

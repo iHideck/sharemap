@@ -41,7 +41,7 @@ https://ihideck.github.io/sharemap/
 | `make setup` | 依存を入れ、国境を取る |
 | `make dev` | 手元でサイトを開く（http://localhost:5173/） |
 | `make check` | 型・単体テスト・ビルドを検査する（CI と同じ） |
-| `make fetch-data` | StatCounter と World Bank から取り直し、`public/data/` を書き出す（1 時間ほど） |
+| `make fetch-data` | StatCounter と World Bank から取り直し、`public/data/` を書き出す（3 時間ほど） |
 | `make fetch-boundaries` | 国境を取り直す。iHideck/geojson の版を上げたら `npm run boundaries -- --update` で sha256 を書き直す |
 
 main に push すると、GitHub Actions がビルドして GitHub Pages に公開します。
