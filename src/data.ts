@@ -14,8 +14,16 @@ export interface TopicData {
   through: string;
   firstYear: number;
   lastYear: number;
-  /** 最後は「そのほか」 */
+  /** 最後は「そのほか」（ネットを使う人の題目では「使わない人」） */
   categories: Category[];
+  /** 地図とランキングの最初のボタンに出す項目の id */
+  featured: string[];
+  /** 版のように順のある項目か。古い順に並ぶ */
+  ordinal: boolean;
+  /** 地図を「いちばん多い項目」で塗れるか */
+  leader: boolean;
+  /** 世界と大陸（または地域）のコード */
+  aggregates: string[];
   /** 地域のコード（国は ISO 3166-1 alpha-2、世界は ww、大陸は af など）→ 年ごとの値（0.1% 単位）。値の無い年は null */
   series: Record<string, (number[] | null)[]>;
 }
@@ -43,6 +51,25 @@ export function shareAt(data: TopicData, code: string, year: number, index: numb
   return sharesAt(data, code, year)?.[index] ?? null;
 }
 
+/**
+ * 項目の値。順のある項目（版）は、その版と、それより新しい版を足した値（「そのほか」は足さない）
+ */
+export function valueOf(data: TopicData, values: number[], index: number): number {
+  if (!data.ordinal) return values[index];
+  let sum = 0;
+  for (let i = index; i < values.length - 1; i++) sum += values[i];
+  return sum;
+}
+
+/** その年か、それより前で値のあるいちばん近い年の値（3 年まで遡る）。年も返す */
+export function latestAt(data: TopicData, code: string, year: number, index: number): { value: number; year: number } | null {
+  for (let y = Math.min(year, data.lastYear); y >= Math.max(data.firstYear, year - 3); y--) {
+    const v = shareAt(data, code, y, index);
+    if (v !== null) return { value: v, year: y };
+  }
+  return null;
+}
+
 /** いちばん多い項目の番号。「そのほか」は、ほかの項目の寄せ集めなので選ばない */
 export function leaderOf(values: number[]): number {
   let best = 0;
@@ -68,7 +95,8 @@ export interface Row {
 
 export interface RankingOptions {
   year: number;
-  index: number;
+  /** その年の値から、並べる値を出す */
+  value: (values: number[]) => number;
   /** 差を見る年数 */
   span: number;
   region: string | null;
@@ -84,8 +112,9 @@ export function ranking(data: TopicData, countries: Countries, codes: Iterable<s
     if (options.region && info?.region !== options.region) continue;
     const population = info?.population ?? null;
     if (options.minPopulation > 0 && (population ?? 0) < options.minPopulation) continue;
-    const before = shareAt(data, code, options.year - options.span, options.index);
-    const value = values[options.index];
+    const prior = sharesAt(data, code, options.year - options.span);
+    const before = prior ? options.value(prior) : null;
+    const value = options.value(values);
     rows.push({
       code,
       value,
